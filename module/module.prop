@@ -1,0 +1,6 @@
+id=lyra_hasremote_fix
+name=Lyra hasRemote Fix (phone crash)
+version=v1.0
+versionCode=1
+author=K40s
+description=Thêm TrustedDeviceInfo.hasRemote() vào LyraSdkSpp 5.0.136 để com.android.phone (HyperOS 4 port) không crash NoSuchMethodError -> hết rớt sóng SIM khi có thiết bị Xiaomi liên thông online.

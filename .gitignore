@@ -1,0 +1,7 @@
+# Xiaomi binaries are never committed: build them locally from your own device.
+*.apk
+*.dex
+*.zip
+input/
+build/
+__pycache__/

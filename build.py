@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Build the LyraHasRemoteFix KernelSU/Magisk module from YOUR device's stock LyraSdkSpp.apk.
+
+    adb pull /product/app/LyraSdkSpp/LyraSdkSpp.apk input/
+    python build.py input/LyraSdkSpp.apk --apktool path/to/apktool.jar
+    -> build/LyraHasRemoteFix-<version>.zip
+
+Steps:
+  1. apktool d -r  (decode dex to smali, resources untouched)
+  2. append patch/TrustedDeviceInfo.hasRemote.smali to TrustedDeviceInfo.smali
+  3. apktool b, take the rebuilt classes.dex
+  4. rebuild the stock APK with only classes.dex replaced: every other entry is copied
+     byte-for-byte, stored entries are aligned (.so to 4096, others to 4), and the original
+     APK Signing Block is transplanted. PackageManager scans system-partition APKs with
+     unsafeGetCertsWithoutVerification, so the stock Xiaomi certificate is kept.
+  5. zip module/ + the patched APK
+
+Needs Python 3.8+ and Java 11+ (JAVA_HOME or java on PATH).
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODULE_SRC = os.path.join(HERE, "module")
+PATCH = os.path.join(HERE, "patch", "TrustedDeviceInfo.hasRemote.smali")
+SMALI_REL = os.path.join("smali", "com", "xiaomi", "continuity", "networking", "TrustedDeviceInfo.smali")
+APK_REL = os.path.join("system", "product", "app", "LyraSdkSpp", "LyraSdkSpp.apk")
+
+
+def java_bin():
+    home = os.environ.get("JAVA_HOME")
+    if home:
+        exe = os.path.join(home, "bin", "java.exe" if os.name == "nt" else "java")
+        if os.path.exists(exe):
+            return exe
+    exe = shutil.which("java")
+    if not exe:
+        sys.exit("java not found: set JAVA_HOME or put java on PATH")
+    return exe
+
+
+def apktool(jar, *args):
+    cmd = [java_bin(), "-jar", jar] + list(args)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode != 0:
+        sys.exit("apktool failed:\n" + r.stdout)
+
+
+def patched_dex(stock, jar, work):
+    src = os.path.join(work, "decoded")
+    apktool(jar, "d", "-r", "-f", "-o", src, stock)
+    smali = os.path.join(src, SMALI_REL)
+    if not os.path.exists(smali):
+        sys.exit("TrustedDeviceInfo.smali not found: is this LyraSdkSpp.apk?")
+    text = open(smali, encoding="utf-8").read()
+    if ".method public hasRemote()Z" in text:
+        sys.exit("this APK already has hasRemote(): no patch needed")
+    if "mMediumTypes:I" not in text:
+        sys.exit("unexpected TrustedDeviceInfo layout (no mMediumTypes): refusing to patch")
+    with open(smali, "a", encoding="utf-8", newline="\n") as f:
+        f.write(open(PATCH, encoding="utf-8").read())
+    out = os.path.join(work, "rebuilt.apk")
+    apktool(jar, "b", "-f", "-o", out, src)
+    dex = zipfile.ZipFile(out).read("classes.dex")
+    if dex.count(b"hasRemote") < 1:
+        sys.exit("rebuilt dex has no hasRemote")
+    return dex
+
+
+def align_for(name):
+    return 4096 if name.endswith(".so") else 4  # .so: extractNativeLibs=false -> page aligned
+
+
+def rebuild_apk(stock, new_dex, out):
+    raw = open(stock, "rb").read()
+    eocd = raw.rfind(b"PK\x05\x06")
+    _, cd_off = struct.unpack("<II", raw[eocd + 12:eocd + 20])
+    if raw[cd_off - 16:cd_off] != b"APK Sig Block 42":
+        sys.exit("no APK Signing Block in stock APK")
+    blk_size = struct.unpack("<Q", raw[cd_off - 24:cd_off - 16])[0]
+    sig_block = raw[cd_off - 8 - blk_size:cd_off]
+    assert struct.unpack("<Q", sig_block[:8])[0] == blk_size
+
+    zin = zipfile.ZipFile(stock)
+    names = [i.filename for i in zin.infolist()]
+    if names.count("classes.dex") != 1 or any(n.startswith("classes") and n.endswith(".dex") and n != "classes.dex" for n in names):
+        sys.exit("expected a single classes.dex")
+    body, central = bytearray(), bytearray()
+    for info in zin.infolist():
+        lh = info.header_offset
+        n, e = struct.unpack("<HH", raw[lh + 26:lh + 30])
+        start = lh + 30 + n + e
+        name = info.filename.encode()
+        if info.filename == "classes.dex":
+            method, data = 0, new_dex
+            crc, csize, usize = zlib.crc32(new_dex) & 0xFFFFFFFF, len(new_dex), len(new_dex)
+        else:
+            method, data = info.compress_type, raw[start:start + info.compress_size]
+            crc, csize, usize = info.CRC, info.compress_size, info.file_size
+        offset = len(body)
+        extra = b""
+        if method == 0:
+            a = align_for(info.filename)
+            extra = b"\x00" * ((a - (offset + 30 + len(name)) % a) % a)
+        dt = info.date_time
+        dostime = (dt[3] << 11) | (dt[4] << 5) | (dt[5] // 2)
+        dosdate = ((dt[0] - 1980) << 9) | (dt[1] << 5) | dt[2]
+        body += struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, method, dostime, dosdate,
+                            crc, csize, usize, len(name), len(extra)) + name + extra + data
+        central += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, method, dostime, dosdate,
+                               crc, csize, usize, len(name), 0, 0, 0, 0, info.external_attr, offset) + name
+    count = len(zin.infolist())
+    eocd_rec = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, count, count, len(central),
+                           len(body) + len(sig_block), 0)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "wb") as f:
+        f.write(body + sig_block + central + eocd_rec)
+
+    zo = zipfile.ZipFile(out)
+    for info in zin.infolist():
+        want = new_dex if info.filename == "classes.dex" else zin.read(info.filename)
+        assert zo.read(info.filename) == want, info.filename
+
+
+def module_version():
+    for line in open(os.path.join(MODULE_SRC, "module.prop"), encoding="utf-8"):
+        if line.startswith("version="):
+            return line.split("=", 1)[1].strip()
+    return "dev"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stock_apk", help="stock LyraSdkSpp.apk pulled from /product/app/LyraSdkSpp/")
+    ap.add_argument("--apktool", default=os.environ.get("APKTOOL_JAR"), help="apktool.jar (or env APKTOOL_JAR)")
+    ap.add_argument("--out", default=os.path.join(HERE, "build"))
+    a = ap.parse_args()
+    if not a.apktool or not os.path.exists(a.apktool):
+        sys.exit("apktool.jar not found: pass --apktool or set APKTOOL_JAR")
+
+    stock_sha = hashlib.sha256(open(a.stock_apk, "rb").read()).hexdigest()
+    stage = os.path.join(a.out, "module")
+    shutil.rmtree(stage, ignore_errors=True)
+    shutil.copytree(MODULE_SRC, stage)
+    with tempfile.TemporaryDirectory() as work:
+        dex = patched_dex(a.stock_apk, a.apktool, work)
+    apk = os.path.join(stage, APK_REL)
+    rebuild_apk(a.stock_apk, dex, apk)
+    patched_sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+    with open(os.path.join(stage, "build.info"), "w", newline="\n") as f:
+        f.write(f"stock_sha256={stock_sha}\npatched_sha256={patched_sha}\n")
+
+    zpath = os.path.join(a.out, f"LyraHasRemoteFix-{module_version()}.zip")
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for root, _, files in os.walk(stage):
+            for fn in files:
+                p = os.path.join(root, fn)
+                z.write(p, os.path.relpath(p, stage).replace(os.sep, "/"))
+    print("stock   sha256", stock_sha)
+    print("patched sha256", patched_sha)
+    print("module", zpath)
+
+
+if __name__ == "__main__":
+    main()
