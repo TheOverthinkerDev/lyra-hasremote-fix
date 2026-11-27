@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""Build the LyraHasRemoteFix KernelSU/Magisk module from YOUR device's stock LyraSdkSpp.apk.
+"""Build the LyraHasRemoteFix KernelSU/Magisk module.
+
+Mode "donor" (recommended, v2): ship the newer LyraSdkSpp from the stock ROM your port is based
+on, byte-for-byte (Xiaomi signature fully intact):
 
     adb pull /product/app/LyraSdkSpp/LyraSdkSpp.apk input/
-    python build.py input/LyraSdkSpp.apk --apktool path/to/apktool.jar
+    python build.py input/LyraSdkSpp.apk --donor donor/LyraSdkSpp.apk
     -> build/LyraHasRemoteFix-<version>.zip
 
-Steps:
+  Checks: the donor has TrustedDeviceInfo.hasRemote(), is com.xiaomi.continuity.sdkapp, and is
+  signed with the same certificate as the device's stock APK (keytool, needs Java).
+
+Mode "patch" (v1, when you have no donor ROM): add hasRemote() to the device's own APK:
+
+    python build.py input/LyraSdkSpp.apk --apktool path/to/apktool.jar
+
+Patch steps:
   1. apktool d -r  (decode dex to smali, resources untouched)
   2. append patch/TrustedDeviceInfo.hasRemote.smali to TrustedDeviceInfo.smali
   3. apktool b, take the rebuilt classes.dex
@@ -137,26 +147,63 @@ def module_version():
     return "dev"
 
 
+def cert_sha256(apk):
+    """SHA-256 fingerprint of the APK signer certificate, via keytool."""
+    exe = java_bin()
+    keytool = os.path.join(os.path.dirname(exe), "keytool.exe" if os.name == "nt" else "keytool")
+    r = subprocess.run([keytool, "-printcert", "-jarfile", apk], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True)
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("SHA256:"):
+            return line.split(":", 1)[1].strip()
+    sys.exit(f"cannot read signer certificate of {apk}:\n{r.stdout}")
+
+
+def check_donor(stock, donor):
+    z = zipfile.ZipFile(donor)
+    dex = b"".join(z.read(n) for n in z.namelist() if n.startswith("classes") and n.endswith(".dex"))
+    if b"Lcom/xiaomi/continuity/networking/TrustedDeviceInfo;" not in dex:
+        sys.exit("donor APK has no TrustedDeviceInfo: is it LyraSdkSpp.apk?")
+    if b"hasRemote" not in dex:
+        sys.exit("donor APK has no hasRemote(): it would not fix the crash")
+    if not any(n.startswith("lib/arm64-v8a/") for n in z.namelist()):
+        sys.exit("donor APK has no arm64-v8a native library")
+    a, b = cert_sha256(stock), cert_sha256(donor)
+    if a != b:
+        sys.exit(f"donor is signed by a different certificate:\n stock {a}\n donor {b}")
+    return a
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stock_apk", help="stock LyraSdkSpp.apk pulled from /product/app/LyraSdkSpp/")
-    ap.add_argument("--apktool", default=os.environ.get("APKTOOL_JAR"), help="apktool.jar (or env APKTOOL_JAR)")
+    ap.add_argument("--donor", help="LyraSdkSpp.apk from the stock ROM the port is based on (mode donor)")
+    ap.add_argument("--apktool", default=os.environ.get("APKTOOL_JAR"), help="apktool.jar (mode patch)")
     ap.add_argument("--out", default=os.path.join(HERE, "build"))
     a = ap.parse_args()
-    if not a.apktool or not os.path.exists(a.apktool):
-        sys.exit("apktool.jar not found: pass --apktool or set APKTOOL_JAR")
 
     stock_sha = hashlib.sha256(open(a.stock_apk, "rb").read()).hexdigest()
     stage = os.path.join(a.out, "module")
     shutil.rmtree(stage, ignore_errors=True)
     shutil.copytree(MODULE_SRC, stage)
-    with tempfile.TemporaryDirectory() as work:
-        dex = patched_dex(a.stock_apk, a.apktool, work)
     apk = os.path.join(stage, APK_REL)
-    rebuild_apk(a.stock_apk, dex, apk)
+    os.makedirs(os.path.dirname(apk), exist_ok=True)
+    if a.donor:
+        cert = check_donor(a.stock_apk, a.donor)
+        shutil.copyfile(a.donor, apk)
+        mode = "donor"
+        print("signer", cert)
+    else:
+        if not a.apktool or not os.path.exists(a.apktool):
+            sys.exit("pass --donor DONOR.apk, or --apktool apktool.jar for patch mode")
+        with tempfile.TemporaryDirectory() as work:
+            dex = patched_dex(a.stock_apk, a.apktool, work)
+        rebuild_apk(a.stock_apk, dex, apk)
+        mode = "patch"
     patched_sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
     with open(os.path.join(stage, "build.info"), "w", newline="\n") as f:
-        f.write(f"stock_sha256={stock_sha}\npatched_sha256={patched_sha}\n")
+        f.write(f"mode={mode}\nstock_sha256={stock_sha}\npatched_sha256={patched_sha}\n")
 
     zpath = os.path.join(a.out, f"LyraHasRemoteFix-{module_version()}.zip")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
@@ -164,8 +211,9 @@ def main():
             for fn in files:
                 p = os.path.join(root, fn)
                 z.write(p, os.path.relpath(p, stage).replace(os.sep, "/"))
+    print("mode", mode)
     print("stock   sha256", stock_sha)
-    print("patched sha256", patched_sha)
+    print("module APK sha256", patched_sha)
     print("module", zpath)
 
 

@@ -1,8 +1,8 @@
 # Lyra hasRemote Fix
 
-Module KernelSU / Magisk sửa lỗi `com.android.phone` crash liên tục trên các ROM port HyperOS 4 (Android 17). Đã thử trên Redmi K40S / POCO F4 (`munch`), ROM `OS4.0.24.0.XKKCNXM`, ReSukiSU.
+Module KernelSU / Magisk sửa lỗi `com.android.phone` crash liên tục trên các ROM port HyperOS 4 (Android 17). Đã thử trên Redmi K40S / POCO F4 (`munch`), ROM port `OS4.0.24.0.XKKCNXM` (dựng từ ROM gốc hongkong `OS4.0.29.0.XFRCNXM`), ReSukiSU.
 
-*A KernelSU/Magisk module that stops `com.android.phone` from crash-looping on HyperOS 4 ports whose TeleService is newer than their `LyraSdkSpp` (continuity SDK). Every crash drops both SIMs for several seconds.*
+*A KernelSU/Magisk module that stops `com.android.phone` from crash-looping on HyperOS 4 ports whose TeleService is newer than their `LyraSdkSpp` (continuity SDK). Every crash drops both SIMs for several seconds. v2 swaps in the donor ROM's untouched LyraSdkSpp; v1 patches the missing method into the old one.*
 
 ## Triệu chứng
 
@@ -21,33 +21,50 @@ Lỗi này xuất hiện mỗi khi một thiết bị Xiaomi liên thông (cùng
 
 ## Nguyên nhân
 
-TeleService của HyperOS 4 gọi `TrustedDeviceInfo.hasRemote()`. Hàm này nằm trong `LyraSdkSpp` (`com.xiaomi.continuity.sdkapp`), nhưng bản 5.0.136 đi kèm ROM port lại không có. Trong toàn bộ TeleService, đây là API **duy nhất** bị thiếu: tôi đã đối chiếu từng lệnh gọi tới `com.xiaomi.continuity.*` với các hàm thư viện có.
+ROM port cập nhật TeleService và `mi_connect_service` lên bản của HyperOS 4 (`mi_connect_service` 6.0.434), nhưng vẫn giữ thư viện `LyraSdkSpp` (`com.xiaomi.continuity.sdkapp`) bản cũ 5.0.136. TeleService gọi `TrustedDeviceInfo.hasRemote()`, mà bản 5.0.136 không có hàm này.
 
-## Bản vá
+Trên máy thử có 13 app gọi vào `com.xiaomi.continuity.*`. 10 app tự đóng gói SDK riêng nên không phụ thuộc vào Lyra. Chỉ 3 app dùng thư viện Lyra dùng chung (`continuity_sdk_app`): TeleService, BluetoothExtension, MiuiAudioMonitor. Trong cả 3, `hasRemote()` là hàm **duy nhất** bị thiếu.
 
-Thêm một method vào `TrustedDeviceInfo`, viết theo đúng kiểu `hasWlan()`/`hasBle()`/`hasP2p()` có sẵn, với `MediumType.REMOTE = 0x40000`:
+## Hai cách sửa
+
+| | v2: `donor` (khuyên dùng) | v1: `patch` |
+|---|---|---|
+| Làm gì | Thay bằng `LyraSdkSpp.apk` **nguyên bản** của ROM gốc (trên máy thử là 6.0.434.10, trùng phiên bản với `mi_connect_service`) | Thêm `hasRemote()` vào `LyraSdkSpp.apk` 5.0.136 của chính máy |
+| Cần | APK Lyra của ROM gốc mà ROM port dựng từ đó | Chỉ cần máy của bạn, cộng apktool |
+| Chữ ký | Không sửa byte nào, chữ ký Xiaomi hợp lệ hoàn toàn (`apksigner verify` qua) | Chữ ký gốc được giữ, nhưng dex đã đổi (PackageManager không kiểm tra nội dung APK hệ thống) |
+| Đồng bộ | Thư viện khớp phiên bản với phía dịch vụ, có đủ 549 API mới của bản 6.x | Chỉ thêm đúng một hàm |
+
+Bản vá v1:
 
 ```java
-public boolean hasRemote() { return (mMediumTypes & 0x40000) == 0x40000; }
+public boolean hasRemote() { return (mMediumTypes & 0x40000) == 0x40000; }  // MediumType.REMOTE
 ```
 
-Smali nằm ở [`patch/TrustedDeviceInfo.hasRemote.smali`](patch/TrustedDeviceInfo.hasRemote.smali).
+viết theo đúng kiểu `hasWlan()`/`hasBle()`/`hasP2p()`. Smali nằm ở [`patch/TrustedDeviceInfo.hasRemote.smali`](patch/TrustedDeviceInfo.hasRemote.smali). `build.py` chỉ thay `classes.dex`, giữ nguyên mọi entry khác (`.so` căn lề 4096) và ghép lại APK Signing Block gốc.
 
-`build.py` chỉ thay `classes.dex` trong APK gốc. Mọi entry khác giữ nguyên từng byte; `.so` được căn lề 4096 vì `extractNativeLibs=false`; APK Signing Block gốc được ghép lại nguyên vẹn. PackageManager đọc chứng chỉ của APK trên phân vùng hệ thống mà không kiểm tra nội dung, nên **chữ ký Xiaomi gốc vẫn được giữ**. Thư mục `oat/` cũ bị thay bằng `.replace` vì odex không còn khớp với dex mới.
-
-`com.android.phone` chạy bằng uid 1001 (không phải uid app), nên KernelSU không gỡ mount module khỏi nó.
+Cả hai cách đều thay thư mục `oat/` cũ bằng `.replace`. `com.android.phone` chạy bằng uid 1001 (không phải uid app), nên KernelSU không gỡ mount module khỏi nó.
 
 ## Build
 
-Repo **không chứa APK của Xiaomi**. Bạn lấy APK từ chính máy của mình:
+Repo **không chứa APK nào của Xiaomi**.
 
 ```sh
 adb pull /product/app/LyraSdkSpp/LyraSdkSpp.apk input/
+
+# v2: donor. Lấy LyraSdkSpp.apk từ /product/app/LyraSdkSpp/ trong product.img của ROM gốc
+python build.py input/LyraSdkSpp.apk --donor donor/LyraSdkSpp.apk
+
+# v1: patch
 python build.py input/LyraSdkSpp.apk --apktool path/to/apktool.jar
-# -> build/LyraHasRemoteFix-v1.0.zip
+
+# -> build/LyraHasRemoteFix-v2.0.zip
 ```
 
-Cần Python 3.8+, Java 11+ và [apktool](https://apktool.org/) (jar). `build.py` sẽ dừng nếu APK đã có sẵn `hasRemote()` (ROM của bạn không cần bản vá này) hoặc nếu cấu trúc class không như mong đợi.
+Cần Python 3.8+ và Java 11+; chế độ patch cần thêm [apktool](https://apktool.org/).
+- Chế độ `donor` dừng nếu APK donor không có `hasRemote()`, không có thư viện arm64, hoặc **không cùng chứng chỉ ký** với APK trên máy.
+- Chế độ `patch` dừng nếu APK đã có sẵn `hasRemote()` hoặc cấu trúc class không như mong đợi.
+
+Lấy `product.img` từ OTA (`payload.bin`): dùng một trình giải `payload.bin` bất kỳ. Image là EROFS; nếu kernel không mount được thì giải nén ngay trên máy bằng `fsck.erofs --extract=DIR product.img`.
 
 ## Cài đặt
 
@@ -55,12 +72,13 @@ Cần Python 3.8+, Java 11+ và [apktool](https://apktool.org/) (jar). `build.py
 2. KernelSU / Magisk → Module → Cài đặt từ bộ nhớ → chọn zip → khởi động lại.
 3. Kiểm tra:
    ```sh
-   adb shell "unzip -p /product/app/LyraSdkSpp/LyraSdkSpp.apk classes.dex | grep -c hasRemote"   # 1
-   adb shell dumpsys package com.xiaomi.continuity.sdkapp | grep signatures                      # chữ ký giữ nguyên
-   adb shell logcat -d | grep "hasRemote ="                                                       # code chạy, không crash
+   adb shell dumpsys package com.xiaomi.continuity.sdkapp | grep -E "versionName|signatures"
+   adb shell logcat -d | grep "hasRemote"      # code của phone chạy qua, không crash
    ```
 
-Khi cài, `customize.sh` so SHA-256 của `LyraSdkSpp.apk` trên máy với APK đã dùng để build, và sẽ dừng nếu hai file khác nhau.
+Khi cài, `customize.sh`:
+- so SHA-256 của `LyraSdkSpp.apk` trên máy với APK đã dùng để build, và dừng nếu hai file khác nhau (vẫn cho nâng cấp từ v1 lên v2);
+- xoá mục `LyraSdkSpp` trong `/data/system/package_cache`. File trong module hiện ra với mtime năm 1970, nên nếu không xoá, PackageManager sẽ tiếp tục dùng bản đệm cũ và báo sai phiên bản. `uninstall.sh` cũng xoá mục này khi gỡ module.
 
 ## Gỡ
 
@@ -68,5 +86,5 @@ Tắt hoặc gỡ module rồi khởi động lại. Nếu máy không khởi đ
 
 ## Lưu ý
 
-- LyraSdkSpp và TeleService là phần mềm của Xiaomi. Repo này chỉ chứa script, smali của bản vá và khung module.
-- Chỉ dùng khi ROM của bạn đúng là bị lỗi này. ROM HyperOS 4 gốc có bản LyraSdkSpp mới hơn, không cần bản vá.
+- LyraSdkSpp, TeleService và mi_connect_service là phần mềm của Xiaomi. Repo này chỉ chứa script, smali của bản vá và khung module.
+- Chỉ dùng khi ROM của bạn đúng là bị lỗi này. ROM HyperOS 4 gốc đã có LyraSdkSpp 6.x, không cần module.
