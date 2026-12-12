@@ -1,6 +1,6 @@
 id=lyra_hasremote_fix
 name=Lyra hasRemote Fix (phone crash)
-version=v2.0
-versionCode=2
+version=v2.1
+versionCode=21
 author=K40s
 description=Sửa com.android.phone crash (NoSuchMethodError hasRemote) trên ROM port HyperOS 4: thay LyraSdkSpp cũ bằng bản của ROM gốc (v2) hoặc vá thêm hàm hasRemote() (v1).

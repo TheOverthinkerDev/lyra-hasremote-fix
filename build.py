@@ -89,7 +89,10 @@ def align_for(name):
     return 4096 if name.endswith(".so") else 4  # .so: extractNativeLibs=false -> page aligned
 
 
-def rebuild_apk(stock, new_dex, out):
+def rebuild_apk(stock, replace, out, add=None):
+    """Copy `stock` to `out` with the entries in `replace` (name -> bytes) swapped and the entries in
+    `add` (name -> bytes, stored) appended; the original APK Signing Block is kept."""
+    add = add or {}
     raw = open(stock, "rb").read()
     eocd = raw.rfind(b"PK\x05\x06")
     _, cd_off = struct.unpack("<II", raw[eocd + 12:eocd + 20])
@@ -101,17 +104,24 @@ def rebuild_apk(stock, new_dex, out):
 
     zin = zipfile.ZipFile(stock)
     names = [i.filename for i in zin.infolist()]
-    if names.count("classes.dex") != 1 or any(n.startswith("classes") and n.endswith(".dex") and n != "classes.dex" for n in names):
-        sys.exit("expected a single classes.dex")
+    for want in replace:
+        if names.count(want) != 1:
+            sys.exit(f"expected exactly one {want}")
     body, central = bytearray(), bytearray()
     for info in zin.infolist():
         lh = info.header_offset
         n, e = struct.unpack("<HH", raw[lh + 26:lh + 30])
         start = lh + 30 + n + e
         name = info.filename.encode()
-        if info.filename == "classes.dex":
-            method, data = 0, new_dex
-            crc, csize, usize = zlib.crc32(new_dex) & 0xFFFFFFFF, len(new_dex), len(new_dex)
+        if info.filename in replace:
+            new = replace[info.filename]
+            method, data = info.compress_type, new
+            if method == zipfile.ZIP_DEFLATED:
+                c = zlib.compressobj(9, zlib.DEFLATED, -15)
+                data = c.compress(new) + c.flush()
+            elif method != zipfile.ZIP_STORED:
+                sys.exit(f"{info.filename}: unsupported compression {method}")
+            crc, csize, usize = zlib.crc32(new) & 0xFFFFFFFF, len(data), len(new)
         else:
             method, data = info.compress_type, raw[start:start + info.compress_size]
             crc, csize, usize = info.CRC, info.compress_size, info.file_size
@@ -127,7 +137,18 @@ def rebuild_apk(stock, new_dex, out):
                             crc, csize, usize, len(name), len(extra)) + name + extra + data
         central += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, method, dostime, dosdate,
                                crc, csize, usize, len(name), 0, 0, 0, 0, info.external_attr, offset) + name
-    count = len(zin.infolist())
+    for fname, new in add.items():
+        if fname in names:
+            sys.exit(f"{fname} already exists")
+        name, offset = fname.encode(), len(body)
+        a = align_for(fname)
+        extra = b"\x00" * ((a - (offset + 30 + len(name)) % a) % a)
+        crc = zlib.crc32(new) & 0xFFFFFFFF
+        body += struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, 0, 0, 0x21, crc, len(new), len(new),
+                            len(name), len(extra)) + name + extra + new
+        central += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, 0, 0, 0x21, crc, len(new), len(new),
+                               len(name), 0, 0, 0, 0, 0, offset) + name
+    count = len(zin.infolist()) + len(add)
     eocd_rec = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, count, count, len(central),
                            len(body) + len(sig_block), 0)
     os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -136,8 +157,10 @@ def rebuild_apk(stock, new_dex, out):
 
     zo = zipfile.ZipFile(out)
     for info in zin.infolist():
-        want = new_dex if info.filename == "classes.dex" else zin.read(info.filename)
+        want = replace.get(info.filename) or zin.read(info.filename)
         assert zo.read(info.filename) == want, info.filename
+    for fname, new in add.items():
+        assert zo.read(fname) == new, fname
 
 
 def module_version():
@@ -191,15 +214,27 @@ def main():
     os.makedirs(os.path.dirname(apk), exist_ok=True)
     if a.donor:
         cert = check_donor(a.stock_apk, a.donor)
-        shutil.copyfile(a.donor, apk)
-        mode = "donor"
+        # A shared library with native code must be multiArch, and a multiArch system app must carry
+        # libraries for every ABI of the device, or PackageManager rejects it whenever it derives the ABI
+        # again (first boot, changed build fingerprint, lost package settings). A donor from a 64-bit-only
+        # ROM has no 32-bit libraries, so borrow them from the device's own APK.
+        zd, zs = zipfile.ZipFile(a.donor), zipfile.ZipFile(a.stock_apk)
+        libs32 = {}
+        if not any(n.startswith("lib/armeabi") for n in zd.namelist()):
+            libs32 = {n: zs.read(n) for n in zs.namelist() if n.startswith("lib/armeabi") and n.endswith(".so")}
+        if libs32:
+            rebuild_apk(a.donor, {}, apk, add=libs32)
+            mode = "donor+lib32"
+        else:
+            shutil.copyfile(a.donor, apk)
+            mode = "donor"
         print("signer", cert)
     else:
         if not a.apktool or not os.path.exists(a.apktool):
             sys.exit("pass --donor DONOR.apk, or --apktool apktool.jar for patch mode")
         with tempfile.TemporaryDirectory() as work:
             dex = patched_dex(a.stock_apk, a.apktool, work)
-        rebuild_apk(a.stock_apk, dex, apk)
+        rebuild_apk(a.stock_apk, {"classes.dex": dex}, apk)
         mode = "patch"
     patched_sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
     with open(os.path.join(stage, "build.info"), "w", newline="\n") as f:

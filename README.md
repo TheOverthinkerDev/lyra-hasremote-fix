@@ -31,7 +31,7 @@ Trên máy thử có 13 app gọi vào `com.xiaomi.continuity.*`. 10 app tự đ
 |---|---|---|
 | Làm gì | Thay bằng `LyraSdkSpp.apk` **nguyên bản** của ROM gốc (trên máy thử là 6.0.434.10, trùng phiên bản với `mi_connect_service`) | Thêm `hasRemote()` vào `LyraSdkSpp.apk` 5.0.136 của chính máy |
 | Cần | APK Lyra của ROM gốc mà ROM port dựng từ đó | Chỉ cần máy của bạn, cộng apktool |
-| Chữ ký | Không sửa byte nào, chữ ký Xiaomi hợp lệ hoàn toàn (`apksigner verify` qua) | Chữ ký gốc được giữ, nhưng dex đã đổi (PackageManager không kiểm tra nội dung APK hệ thống) |
+| Chữ ký | Donor có đủ ABI: không sửa byte nào, chữ ký Xiaomi hợp lệ hoàn toàn. Donor chỉ có arm64: thêm thư viện 32-bit, chữ ký gốc được giữ như chế độ patch | Chữ ký gốc được giữ, nhưng dex đã đổi (PackageManager không kiểm tra nội dung APK hệ thống) |
 | Đồng bộ | Thư viện khớp phiên bản với phía dịch vụ, có đủ 549 API mới của bản 6.x | Chỉ thêm đúng một hàm |
 
 Bản vá v1:
@@ -61,6 +61,7 @@ python build.py input/LyraSdkSpp.apk --apktool path/to/apktool.jar
 ```
 
 Cần Python 3.8+ và Java 11+; chế độ patch cần thêm [apktool](https://apktool.org/).
+- Từ v2.1, nếu APK donor chỉ có thư viện arm64 (ROM gốc là máy 64-bit thuần) còn máy bạn có cả ABI 32-bit, `build.py` chép thêm `lib/armeabi-v7a/*.so` từ APK của máy vào APK donor (`mode=donor+lib32`, giữ nguyên APK Signing Block). Thiếu bước này, PackageManager loại gói mỗi khi phải xác định lại ABI (lần boot đầu, đổi build fingerprint, mất thiết lập gói): `Failed to scan /product/app/LyraSdkSpp: The multiArch app's native libs don't support all the natively supported ABIs of the device`. Khi đó `continuity_sdk_app` biến mất và `com.android.phone` crash với `NoClassDefFoundError: com.qti.extphone.ExtTelephonyManager`. Tắt `multiArch` trong manifest không dùng được: `Shared library with native libs must be multiarch`.
 - Chế độ `donor` dừng nếu APK donor không có `hasRemote()`, không có thư viện arm64, hoặc **không cùng chứng chỉ ký** với APK trên máy.
 - Chế độ `patch` dừng nếu APK đã có sẵn `hasRemote()` hoặc cấu trúc class không như mong đợi.
 
